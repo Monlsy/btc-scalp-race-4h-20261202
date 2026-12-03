@@ -2,7 +2,7 @@
 
 Two layers, one position at a time (long only, cbBTC/USDC):
 
-1. Snap-back core: after a sharp 5-bar drop (>= 45 bps) the pool price
+1. Snap-back core: after a sharp 5-bar drop (>= 50 bps) the pool price
    tends to snap back over the next ~10 bars (dev-window finding:
    mean +17 bps over 10 bars after a 5-bar drop beyond -30 bps, larger
    after deeper drops). Buy $700, add $300 if the drop deepens to
@@ -31,7 +31,7 @@ BPS = 10_000
 MAX_SLIPPAGE_BPS = 300
 
 # Core layer.
-CORE_DROP_BPS = 45          # 5-bar drop that triggers a core buy
+CORE_DROP_BPS = 50          # 5-bar drop that triggers a core buy
 CORE_SIZE_UNITS = 700_000_000      # $700
 CORE_ADD_DROP_BPS = 65      # drop that triggers the $300 add-on
 CORE_ADD_UNITS = 300_000_000       # $300
@@ -54,21 +54,13 @@ PACE_WINDOW = 240
 class Bot:
     def __init__(self):
         self.closes = []        # raw close ints, one per bar seen
-        self.fills = []         # fill_bar seq of every filled order
+        self.fills = []         # seq of the bar at which each order filled
         self.mode = None        # None | "core" | "filler"
         self.hold = 0           # bars held (first bar after fill counts as 1)
         self.added = False      # core add-on already used for this position
-
-    def entry_price(self, state):
-        """Average entry price (raw price units) from the position's cost
-        basis, which includes fees. None when flat."""
-        pos = state.positions.get(SYMBOL)
-        if pos is None or pos.qty <= 0:
-            return None
-        sym = state.symbols[SYMBOL]
-        qs = state.hello["capital"]["quote_scale"]
-        scale = 10 ** (sym["qty_scale"] + sym["price_scale"])
-        return pos.cost * scale // (pos.qty * 10 ** qs)
+        self.entry_close = None  # close of the bar on which the position
+        # was decided (TP/SL are measured from it, exactly as backtested;
+        # the fill lands at the next bar's open, a few bps away)
 
     def drop_bps(self, bars_back):
         """How far the latest close fell from the close `bars_back` ago, bps."""
@@ -92,7 +84,10 @@ class Bot:
         return (hi - self.closes[-1]) * BPS // hi
 
     def behind_pace(self, seq):
-        """True when filled orders in the trailing window lag the pace."""
+        """True when filled orders in the trailing window lag the pace.
+        Fills are counted by the seq of the bar they filled at (fills are
+        reported in that bar's batch); fill_bar itself is a millisecond
+        timestamp, not a seq, so it must not be compared with seq."""
         lo = seq - PACE_WINDOW + 1
         count = sum(1 for f in self.fills if f >= lo)
         seen = min(seq + 1, PACE_WINDOW)
@@ -105,7 +100,8 @@ class Bot:
         self.closes.append(int(bar["c"]))
         for fill in batch.get("fills", []):
             if fill.get("status") == "filled" and fill.get("symbol") == SYMBOL:
-                self.fills.append(int(fill["fill_bar"]))
+                # Fills reported in this batch filled at this bar's open.
+                self.fills.append(state.seq)
 
         if state.warming_up:
             return []
@@ -117,20 +113,33 @@ class Bot:
             self.mode = None
             self.hold = 0
             self.added = False
+            self.entry_close = None
         else:
             self.hold += 1
 
         # --- holding: manage the open position -------------------------
         if qty > 0:
-            # A core signal pre-empts a filler position: sell now, the
-            # core buy follows on the next bar.
+            # A core signal pre-empts a filler position: sell the filler
+            # AND buy the core in the same reply, so the core still fills
+            # at the next bar's open (the sell's proceeds never fund the
+            # buy, but the cash on hand covers the $700 while a $100
+            # filler is held).
             if self.mode == "filler" and self.drop_bps(5) >= CORE_DROP_BPS:
-                self.mode = None
+                self.mode = "core"
                 self.hold = 0
                 self.added = False
-                return [{"side": "sell", "symbol": SYMBOL, "qty": qty,
-                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
-            entry = self.entry_price(state)
+                self.entry_close = int(bar["c"])
+                orders = [{"side": "sell", "symbol": SYMBOL, "qty": qty,
+                           "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+                if state.cash >= CORE_SIZE_UNITS:
+                    orders.append({"side": "buy", "symbol": SYMBOL,
+                                   "notional_quote_units": CORE_SIZE_UNITS,
+                                   "max_slippage_bps": MAX_SLIPPAGE_BPS})
+                else:
+                    self.mode = None
+                    self.entry_close = None
+                return orders
+            entry = self.entry_close
             close = int(bar["c"])
             ret_bps = 0 if not entry else (close - entry) * BPS // entry
             if self.mode == "core":
@@ -138,6 +147,7 @@ class Bot:
                     self.mode = None
                     self.hold = 0
                     self.added = False
+                    self.entry_close = None
                     return [{"side": "sell", "symbol": SYMBOL, "qty": qty,
                              "max_slippage_bps": MAX_SLIPPAGE_BPS}]
                 if (not self.added and self.drop_bps(5) >= CORE_ADD_DROP_BPS
@@ -153,6 +163,7 @@ class Bot:
                     self.mode = None
                     self.hold = 0
                     self.added = False
+                    self.entry_close = None
                     return [{"side": "sell", "symbol": SYMBOL, "qty": qty,
                              "max_slippage_bps": MAX_SLIPPAGE_BPS}]
             return []
@@ -162,15 +173,18 @@ class Bot:
             self.mode = "core"
             self.hold = 0
             self.added = False
+            self.entry_close = int(bar["c"])
             return [{"side": "buy", "symbol": SYMBOL,
                      "notional_quote_units": CORE_SIZE_UNITS,
                      "max_slippage_bps": MAX_SLIPPAGE_BPS}]
         if (self.behind_pace(state.seq)
+                and len(self.closes) >= FILLER_HIGH_BARS
                 and self.high_dip_bps() >= FILLER_DIP_BPS
                 and state.cash >= FILLER_SIZE_UNITS):
             self.mode = "filler"
             self.hold = 0
             self.added = False
+            self.entry_close = int(bar["c"])
             return [{"side": "buy", "symbol": SYMBOL,
                      "notional_quote_units": FILLER_SIZE_UNITS,
                      "max_slippage_bps": MAX_SLIPPAGE_BPS}]
