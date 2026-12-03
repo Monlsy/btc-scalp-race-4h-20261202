@@ -7,7 +7,7 @@ entered in make.fun's BTC scalp race (4-hour live race, 2026-12-03).
 
 Two layers, one long-only position at a time:
 
-1. **Snap-back core.** After a sharp 5-bar drop (≥ 45 bps) the pool price
+1. **Snap-back core.** After a sharp 5-bar drop (≥ 50 bps) the pool price
    tends to snap back over the next ~10 bars. On the frozen dev window
    the mean 10-bar return after a 5-bar drop beyond −30 bps is +17 bps,
    larger after deeper drops. Buy $700, add $300 if the drop deepens to
@@ -20,10 +20,10 @@ Two layers, one long-only position at a time:
 
 ## Dev-window result (kit `grade-local`, `--driver process`)
 
-- Net PnL: **+$2.75** (simulated; official grade-local figure in the
-  handoff — the two must agree)
-- Trades: 124; max drawdown: 1.17%
+- Net PnL: **+$1.73** (official grade-local, worktree)
+- Trades: 124; max drawdown: 1.25%; Sharpe: 0.0049
 - Every 240-bar slice of the dev window: 20–21 trades (guardrail proxy)
+- Deterministic: two executions reproduce byte for byte (L1 reproduced)
 
 ## Layout
 
